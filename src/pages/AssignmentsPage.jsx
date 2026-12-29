@@ -11,6 +11,12 @@ import {
   checkAssignmentExists,
   getEnabledPlayers,
 } from '../api/client';
+import {
+  buildHeaders,
+  getTierLevelIds,
+  parseAssignmentSheet,
+  sheetLayout,
+} from '../utils/assignmentExcel';
 import ScifiSpinner from '../components/ScifiSpinner';
 import './AssignmentsPage.css';
 
@@ -30,6 +36,11 @@ const ASSIGNMENT_LABELS = {
   sconsigliato: '✗ Sconsigliato',
 };
 
+/** Flag top tier per livello (levelId → true) ricavati dai boss di un risultato. */
+function topTiersOf(stats) {
+  return Object.fromEntries((stats?.bosses || []).filter(b => b.topTier).map(b => [b.levelId, true]));
+}
+
 // ── Main page ────────────────────────────────────────────────────────────────
 
 export default function AssignmentsPage() {
@@ -41,6 +52,11 @@ export default function AssignmentsPage() {
 
   // Configuration state: levelId → bossId
   const [config, setConfig] = useState({});
+
+  // Modalità di calcolo; topTiers (levelId → bool) e rankingReference valgono solo in modalità TIER
+  const [mode, setMode] = useState('STANDARD');
+  const [topTiers, setTopTiers] = useState({});
+  const [rankingReference, setRankingReference] = useState('PREVIOUS');
 
   // Stats result
   const [stats, setStats] = useState(null);
@@ -142,13 +158,35 @@ export default function AssignmentsPage() {
     : [];
 
   // ── Config helpers ──────────────────────────────────────────────────────
+  const tierMode = mode === 'TIER';
+  const tierLevelIds = getTierLevelIds(levels);
   const allConfigured = levels.length > 0 && levels.every(l => config[l.id]);
 
   function handleBossSelect(levelId, bossId) {
     setConfig(prev => ({ ...prev, [levelId]: bossId ? Number(bossId) : undefined }));
-    // Reset stats when config changes
+    resetResult();
+  }
+
+  // Reset stats when config changes
+  function resetResult() {
     setStats(null);
     setComputeError('');
+  }
+
+  function handleModeChange(nextMode) {
+    if (nextMode === mode) return;
+    setMode(nextMode);
+    resetResult();
+  }
+
+  function handleTopTierToggle(levelId) {
+    setTopTiers(prev => ({ ...prev, [levelId]: !prev[levelId] }));
+    resetResult();
+  }
+
+  function handleRankingReferenceChange(value) {
+    setRankingReference(value);
+    resetResult();
   }
 
   // ── Compute ─────────────────────────────────────────────────────────────
@@ -156,14 +194,24 @@ export default function AssignmentsPage() {
     setComputing(true);
     setComputeError('');
     try {
-      const payload = levels.map(l => ({ levelId: l.id, bossId: config[l.id] }));
-      const res = await computeAssignmentStats(payload);
-      if (res.status === 'OK') {
+      const payload = levels.map(l => ({
+        levelId: l.id,
+        bossId: config[l.id],
+        ...(tierMode ? { topTier: tierLevelIds.has(l.id) && !!topTiers[l.id] } : {}),
+      }));
+      const res = await computeAssignmentStats(payload, tierMode ? { mode, rankingReference } : undefined);
+      if (res.status === 'OK' && tierMode && res.data?.mode !== 'TIER') {
+        // BE non aggiornato: ignora la modalità e risponde con un calcolo Standard
+        setStats(null);
+        setComputeError('Modalità Tier non disponibile sul server.');
+      } else if (res.status === 'OK') {
         setStats(res.data);
       } else {
+        if (tierMode) setStats(null);
         setComputeError(res.message || 'Errore nel calcolo.');
       }
     } catch (e) {
+      if (tierMode) setStats(null);
       setComputeError(e.message || 'Errore di rete.');
     } finally {
       setComputing(false);
@@ -296,6 +344,10 @@ export default function AssignmentsPage() {
       if (parsed.saveSeason)  setSaveSeason(parsed.saveSeason);
       else                    setSaveSeason(Number(loadSeason));
       setExtraPlayers(parsed.extraPlayers || []);
+      // I salvataggi precedenti alla modalità Tier non hanno stats.mode
+      setMode(parsed.stats?.mode === 'TIER' ? 'TIER' : 'STANDARD');
+      setTopTiers(topTiersOf(parsed.stats));
+      setRankingReference(parsed.stats?.rankingReference || 'PREVIOUS');
       if (parsed.stats) {
         // Restore saved stats without triggering the assignments-init effect
         skipAssignmentInitRef.current = true;
@@ -375,15 +427,9 @@ export default function AssignmentsPage() {
       const HEADER_BG  = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0D1B2A' } };
 
       // ── Header row ──────────────────────────────────────────────────────
-      const headerValues = [
-        'PLAYER',
-        'TOT. CONS.',
-        ...targets.map(t =>
-          t.isBoss
-            ? `[${t.boss.levelDesc}][B] ${t.label}`
-            : `[${t.boss.levelDesc}][S] ${t.label}`
-        ),
-      ];
+      const tierExport = stats.mode === 'TIER';
+      const { tierCol, totalCol, firstTargetCol: targetStart } = sheetLayout(tierExport);
+      const headerValues = buildHeaders(targets, tierExport);
       const hRow = ws.addRow(headerValues);
       hRow.height = 30;
       hRow.eachCell(cell => {
@@ -405,24 +451,31 @@ export default function AssignmentsPage() {
       }
 
       // ── Player rows ──────────────────────────────────────────────────────
-      // Column layout: 1=PLAYER, 2=TOT.CONS.(formula), 3..N+2=targets
-      const players = stats.playerAssignments.map(pa => ({ userId: pa.userId, playerName: pa.playerName }));
+      // Column layout: see sheetLayout (TOT.CONS. is a formula)
+      const players = stats.playerAssignments;
       const firstDataRow = 2;                          // row 1 is header
       const lastDataRow  = firstDataRow + players.length - 1;
-      const firstTargetCol = colLetter(3);
-      const lastTargetCol  = colLetter(targets.length + 2);
+      const firstTargetCol = colLetter(targetStart);
+      const lastTargetCol  = colLetter(targetStart + targets.length - 1);
 
       players.forEach((p, pIdx) => {
         const rowNum = firstDataRow + pIdx;
         const ua = assignments[p.userId] || {};
         const assignValues = targets.map(t => LABEL_EXPORT[ua[t.key] || 'sconsigliato']);
-        // col 2 is left empty here — will be overwritten with formula below
-        const row = ws.addRow([p.playerName, null, ...assignValues]);
+        // TOT.CONS. is left empty here — will be overwritten with formula below
+        const row = ws.addRow([p.playerName, ...(tierExport ? [p.tier || null] : []), null, ...assignValues]);
 
         row.getCell(1).font = { bold: true, color: { argb: 'FFC8D8E8' }, size: 10 };
         row.getCell(1).fill = DARK_BG;
 
-        const totCell = row.getCell(2);
+        if (tierExport) {
+          const tierCell = row.getCell(tierCol);
+          tierCell.font = { bold: true, color: { argb: p.tier === 'TOP' ? 'FFFFA040' : 'FFC8D8E8' }, size: 10 };
+          tierCell.fill = DARK_BG;
+          tierCell.alignment = { horizontal: 'center', vertical: 'middle' };
+        }
+
+        const totCell = row.getCell(totalCol);
         totCell.value = { formula: `COUNTIF(${firstTargetCol}${rowNum}:${lastTargetCol}${rowNum},"Consigliato")` };
         totCell.font = { bold: true, color: { argb: 'FF40C880' }, size: 10 };
         totCell.fill = DARK_BG;
@@ -430,7 +483,7 @@ export default function AssignmentsPage() {
 
         targets.forEach((t, idx) => {
           const val = ua[t.key] || 'sconsigliato';
-          const cell = row.getCell(idx + 3);
+          const cell = row.getCell(targetStart + idx);
           cell.fill = CELL_FILL[val];
           cell.font = { color: CELL_FONT_COLOR[val], size: 10 };
           cell.alignment = { horizontal: 'center', vertical: 'middle' };
@@ -438,16 +491,16 @@ export default function AssignmentsPage() {
       });
 
       // ── Total row ────────────────────────────────────────────────────────
-      // col 2 = SUM of the TOT.CONS. column; cols 3..N+2 = COUNTIF per target
-      const tRow = ws.addRow(['TOTALE', null, ...targets.map(() => null)]);
+      // TOT.CONS. = SUM of its column; target columns = COUNTIF per target
+      const tRow = ws.addRow(['TOTALE', ...headerValues.slice(1).map(() => null)]);
 
       // Grand total: sum of the TOT.CONS. column
-      const bCol = colLetter(2);
-      tRow.getCell(2).value = { formula: `SUM(${bCol}${firstDataRow}:${bCol}${lastDataRow})` };
+      const bCol = colLetter(totalCol);
+      tRow.getCell(totalCol).value = { formula: `SUM(${bCol}${firstDataRow}:${bCol}${lastDataRow})` };
 
       // Per-target count: COUNTIF down each target column
       targets.forEach((_, idx) => {
-        const colIdx = idx + 3;
+        const colIdx = targetStart + idx;
         const col = colLetter(colIdx);
         tRow.getCell(colIdx).value = {
           formula: `COUNTIF(${col}${firstDataRow}:${col}${lastDataRow},"Consigliato")`,
@@ -462,8 +515,9 @@ export default function AssignmentsPage() {
 
       // ── Column widths ─────────────────────────────────────────────────────
       ws.getColumn(1).width = 22;
-      ws.getColumn(2).width = 12;
-      for (let c = 3; c <= targets.length + 2; c++) {
+      if (tierExport) ws.getColumn(tierCol).width = 8;
+      ws.getColumn(totalCol).width = 12;
+      for (let c = targetStart; c < targetStart + targets.length; c++) {
         ws.getColumn(c).width = 18;
       }
 
@@ -581,68 +635,37 @@ export default function AssignmentsPage() {
       const ws = workbook.worksheets[0];
       if (!ws) throw new Error('Nessun foglio trovato nel file.');
 
-      const headerRow = ws.getRow(1);
-      if (headerRow.getCell(1).value !== 'PLAYER' || headerRow.getCell(2).value !== 'TOT. CONS.') {
-        throw new Error('Formato non valido: intestazioni colonne non corrispondenti.');
-      }
-
-      const targets = allTargetKeys();
-      const headerToKey = {};
-      for (const t of targets) {
-        const label = t.isBoss
-          ? `[${t.boss.levelDesc}][B] ${t.label}`
-          : `[${t.boss.levelDesc}][S] ${t.label}`;
-        headerToKey[label] = t.key;
-      }
-
-      const targetColMap = [];
-      for (let c = 3; c <= ws.columnCount; c++) {
-        const header = headerRow.getCell(c).value;
-        if (!header) break;
-        if (!(header in headerToKey)) {
-          throw new Error(`Formato non valido: colonna sconosciuta "${header}".`);
-        }
-        targetColMap.push({ col: c, key: headerToKey[header] });
-      }
-      if (targetColMap.length !== targets.length) {
-        throw new Error('Formato non valido: numero di colonne target non corrispondente.');
-      }
-
       const nameToUserId = {};
       for (const pa of stats.playerAssignments) nameToUserId[pa.playerName] = pa.userId;
       for (const ep of extraPlayers) {
         if (ep.userId && ep.playerName) nameToUserId[ep.playerName] = ep.userId;
       }
 
-      const VALID_VALUES = new Set(['consigliato', 'affrontabile', 'sconsigliato']);
-      const newAssignments = { ...assignments };
-      let importedCount = 0;
-
-      ws.eachRow((row, rowNum) => {
-        if (rowNum === 1) return;
-        const playerName = row.getCell(1).value;
-        if (!playerName || playerName === 'TOTALE') return;
-
-        const userId = nameToUserId[playerName];
-        if (!userId) return;
-
-        const playerAssign = { ...(newAssignments[userId] || {}) };
-        for (const { col, key } of targetColMap) {
-          const raw = row.getCell(col).value;
-          const normalized = typeof raw === 'string' ? raw.toLowerCase() : null;
-          if (normalized && VALID_VALUES.has(normalized)) {
-            playerAssign[key] = normalized;
-          } else if (raw !== null && raw !== undefined) {
-            throw new Error(`Valore non valido "${raw}" per il giocatore "${playerName}".`);
-          }
-        }
-        newAssignments[userId] = playerAssign;
-        importedCount++;
+      const result = parseAssignmentSheet(ws, {
+        targets: allTargetKeys(),
+        tierLevelIds,
+        nameToUserId,
+        assignments,
       });
 
-      skipAssignmentInitRef.current = true;
-      setAssignments(newAssignments);
-      showToast(`Importati ${importedCount} giocatori dall'excel.`, 'success');
+      if (result.tierFile) {
+        const nextStats = {
+          ...stats,
+          mode: 'TIER',
+          bosses: stats.bosses.map(b => ({ ...b, topTier: result.topKeys.has(`${b.levelId}_${b.apiType}`) })),
+          playerAssignments: stats.playerAssignments.map(pa => ({
+            ...pa,
+            tier: result.tiers[pa.userId] || pa.tier,
+          })),
+        };
+        // Solo qui cambia stats: le assegnazioni del file non vanno sovrascritte da quelle iniziali
+        skipAssignmentInitRef.current = true;
+        setStats(nextStats);
+        setMode('TIER');
+        setTopTiers(topTiersOf(nextStats));
+      }
+      setAssignments(result.assignments);
+      showToast(`Importati ${result.importedCount} giocatori dall'excel.`, 'success');
     } catch (err) {
       showToast('Errore importazione: ' + (err.message || 'sconosciuto'), 'error');
     } finally {
@@ -706,7 +729,7 @@ export default function AssignmentsPage() {
   // ── Render ───────────────────────────────────────────────────────────────
   const targetKeys = allTargetKeys();
   const allPlayers = [
-    ...(stats ? stats.playerAssignments.map(pa => ({ userId: pa.userId, playerName: pa.playerName })) : []),
+    ...(stats ? stats.playerAssignments.map(pa => ({ userId: pa.userId, playerName: pa.playerName, tier: pa.tier })) : []),
     ...extraPlayers,
   ].sort((a, b) => a.playerName.localeCompare(b.playerName));
 
@@ -737,6 +760,35 @@ export default function AssignmentsPage() {
         <section className="assign-section">
           <h2 className="assign-section__title">CONFIGURAZIONE SEASON</h2>
 
+          <div className="assign-mode">
+            <div className="assign-mode__switch">
+              {[['STANDARD', 'STANDARD'], ['TIER', 'TIER MODE']].map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  className={`assign-mode__btn${mode === value ? ' assign-mode__btn--active' : ''}`}
+                  aria-pressed={mode === value}
+                  onClick={() => handleModeChange(value)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {tierMode && (
+              <label className="assign-mode__ranking">
+                Classifica di riferimento
+                <select
+                  className="assign-select"
+                  value={rankingReference}
+                  onChange={e => handleRankingReferenceChange(e.target.value)}
+                >
+                  <option value="PREVIOUS">Precedente (corrente − 1)</option>
+                  <option value="CURRENT">Corrente</option>
+                </select>
+              </label>
+            )}
+          </div>
+
           <div className="assign-config-grid">
             {levels.map(level => (
               <div key={level.id} className="assign-config-row">
@@ -751,6 +803,23 @@ export default function AssignmentsPage() {
                     <option key={b.id} value={b.id}>{b.descrizione}</option>
                   ))}
                 </select>
+                {tierMode && (
+                  <label
+                    className="assign-top-flag"
+                    title={tierLevelIds.has(level.id)
+                      ? 'Top tier se selezionato, altrimenti low tier'
+                      : 'I tier valgono solo per gli ultimi 5 boss: sconsigliato per tutti'}
+                  >
+                    <input
+                      type="checkbox"
+                      className="assign-hide-check"
+                      disabled={!tierLevelIds.has(level.id)}
+                      checked={tierLevelIds.has(level.id) && !!topTiers[level.id]}
+                      onChange={() => handleTopTierToggle(level.id)}
+                    />
+                    TOP
+                  </label>
+                )}
               </div>
             ))}
           </div>
@@ -836,6 +905,11 @@ export default function AssignmentsPage() {
           <section className="assign-section assign-section--table">
             <h2 className="assign-section__title">
               ASSIGNMENT TABLE — Season {stats.currentSeason}
+              {stats.mode === 'TIER' && (
+                <span className="assign-tier-info">
+                  TIER MODE{stats.rankingSeason ? ` — Classifica: S${stats.rankingSeason}` : ''}
+                </span>
+              )}
             </h2>
 
             <div className="assign-table-wrap">
@@ -861,6 +935,7 @@ export default function AssignmentsPage() {
                         <td className="assign-td assign-td--target">
                           <span className="assign-level-badge">{boss.levelDesc}</span>
                           {boss.bossDesc}
+                          {boss.topTier && <span className="assign-tier-badge assign-tier-badge--top">TOP</span>}
                           {boss.minis.length > 0 && (
                             <span className="assign-mini-count"> +{boss.minis.length} mini</span>
                           )}
@@ -970,7 +1045,12 @@ export default function AssignmentsPage() {
                     const { c, a, s } = playerSummary(p.userId);
                     return (
                       <tr key={p.userId} className="assign-tr">
-                        <td className="assign-td assign-td--player">{p.playerName}</td>
+                        <td className="assign-td assign-td--player">
+                          {p.playerName}
+                          {stats.mode === 'TIER' && p.tier && (
+                            <span className={`assign-tier-badge assign-tier-badge--${p.tier.toLowerCase()}`}>{p.tier}</span>
+                          )}
+                        </td>
                         <td className="assign-td assign-td--count assign-count--cons">
                           {c}
                           <button className="assign-lens-btn" title="Mostra boss" onClick={() => openPlayerFilter(p.userId, 'consigliato', p.playerName)}>🔍</button>

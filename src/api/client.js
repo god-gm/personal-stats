@@ -83,10 +83,10 @@ export async function getBosses() {
 
 // ── Assignments ─────────────────────────────────────────────────────────────
 
-export async function computeAssignmentStats(levels) {
+export async function computeAssignmentStats(levels, tierOptions = {}) {
   return request('/api/assignments/stats', {
     method: 'POST',
-    body: JSON.stringify({ levels }),
+    body: JSON.stringify({ levels, ...tierOptions }),
   });
 }
 
